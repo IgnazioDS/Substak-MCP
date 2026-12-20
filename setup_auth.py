@@ -27,6 +27,23 @@ MANUAL_PROMPT = (
 )
 
 
+def resolve_browser_package(choice: Optional[str]) -> str:
+    """Resolve the configured browser to its Playwright package name."""
+    name = (choice or "chromium").strip().lower() or "chromium"
+    aliases = {
+        "chromium": "chromium",
+        "chrome": "chromium",
+        "webkit": "webkit",
+        "safari": "webkit",
+        "firefox": "firefox",
+    }
+    if name not in aliases:
+        raise ValueError(
+            "SUBSTACK_MCP_BROWSER must be chromium, chrome, webkit, safari, or firefox"
+        )
+    return aliases[name]
+
+
 class SubstackAuthSetup:
     """Interactive setup wizard for Substack authentication"""
 
@@ -168,12 +185,12 @@ class SubstackAuthSetup:
         SUBSTACK_MCP_BROWSER=webkit|safari|firefox|chromium|chrome.
         Playwright WebKit is Safari's engine, not Safari.app.
         """
-        choice = (os.environ.get("SUBSTACK_MCP_BROWSER") or "chromium").strip().lower()
-        if choice in {"webkit", "safari"}:
+        choice = resolve_browser_package(os.environ.get("SUBSTACK_MCP_BROWSER"))
+        if choice == "webkit":
             print("Launching WebKit / Safari engine (Playwright)...")
             print("Note: this is Safari's engine, not Safari.app itself.")
             return playwright.webkit.launch(headless=False)
-        if choice in {"firefox"}:
+        if choice == "firefox":
             print("Launching Firefox (Playwright)...")
             return playwright.firefox.launch(headless=False)
         print("Launching Chromium (Playwright)...")
@@ -442,13 +459,7 @@ if __name__ == "__main__":
         # Install playwright browsers if needed
         import subprocess
 
-        browser_choice = (os.environ.get("SUBSTACK_MCP_BROWSER") or "chromium").strip().lower()
-        if browser_choice in {"webkit", "safari"}:
-            browser_pkg = "webkit"
-        elif browser_choice == "firefox":
-            browser_pkg = "firefox"
-        else:
-            browser_pkg = "chromium"
+        browser_pkg = resolve_browser_package(os.environ.get("SUBSTACK_MCP_BROWSER"))
         subprocess.run(
             [sys.executable, "-m", "playwright", "install", browser_pkg], check=False
         )

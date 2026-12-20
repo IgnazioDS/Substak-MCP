@@ -3,7 +3,32 @@
 
 import asyncio
 
-from setup_auth import SubstackAuthSetup
+import pytest
+
+from setup_auth import SubstackAuthSetup, resolve_browser_package
+
+
+@pytest.mark.parametrize(
+    ("choice", "expected"),
+    [
+        (None, "chromium"),
+        ("", "chromium"),
+        ("   ", "chromium"),
+        ("chromium", "chromium"),
+        ("chrome", "chromium"),
+        ("webkit", "webkit"),
+        ("safari", "webkit"),
+        ("firefox", "firefox"),
+        ("  WEBKIT  ", "webkit"),
+    ],
+)
+def test_browser_package_selection(choice, expected):
+    assert resolve_browser_package(choice) == expected
+
+
+def test_browser_package_rejects_unknown_browser():
+    with pytest.raises(ValueError, match="SUBSTACK_MCP_BROWSER"):
+        resolve_browser_package("firfox")
 
 
 class FakeContext:
