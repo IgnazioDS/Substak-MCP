@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Write tools ask the user directly for approval when the MCP client supports elicitation, whatever confirmation values the model passes.
+- `SUBSTACK_MCP_REQUIRE_HUMAN_APPROVAL=true` refuses writes when the client cannot ask the user.
+- Write tools declare `confirmation_token` in their schemas and carry destructive-action annotations.
+- Update previews show the new content and any audience change.
+
+### Changed
+- Failed tool calls now set the MCP `isError` flag. Clients that matched on error text in successful results should check the flag instead.
+- Adding a paywall with `update_post` makes a free post paid-only, as `create_formatted_post` already did.
+- `python-substack` 0.1.22 is now the minimum version.
+
+### Fixed
+- `duplicate_post` copies the original document exactly, instead of pasting its raw JSON into one paragraph.
+- Bold, italic, code and links work in headings, lists and blockquotes, and can be nested.
+- Lines starting with `#` that are not headings, such as `#buildinpublic`, are no longer deleted.
+- Links containing parentheses are no longer cut short.
+- HTML keeps inline images, links inside other formatting, nested list items and separate quote paragraphs. HTML comments are no longer published.
+- Reading a post with `get_post_content` and saving it back keeps literal `*`, `#`, `[` and similar characters, which are escaped only where markdown would misread them.
+- Numbered lists keep their first number, and code after an unclosed ``` fence stays code.
+- Paywall markers inside HTML lists take effect, and markers shown as code examples no longer do.
+- The publish preview shows the publication's subscriber count instead of the first section's.
+- Pasted HTML no longer publishes scripts, styles or page titles, no longer turns Google Docs text bold, and keeps loose text inside lists.
+- Reading and saving a post keeps bullet items and quote paragraphs separate, and keeps code that contains ``` fences.
+- A backslash makes a paywall marker plain text (`\<!-- PAYWALL -->`). Only the first marker in a post becomes a paywall.
+- `get_subscriber_count` reports an error when the lookup fails, and "unavailable" only when Substack does not expose the count.
+- Empty text nodes, which Substack's editor rejects, are no longer sent.
+- `get_post_content` includes code blocks, dividers, native ordered lists, small headings and image captions.
+- An expired login or failed request is reported as an error instead of "no drafts" or "no sections".
+
+### Security
+- RSS, research and image URLs can no longer reach localhost or private networks, including through redirects or DNS.
+- The account email and draft titles are no longer written to logs.
+- The temporary plaintext cookie file is deleted as soon as the client is created, instead of when the server stops.
+- `python-dotenv` 1.2.2 is now the minimum version (PYSEC-2026-2270).
+
 ## [1.0.5] - 2026-05-07
 
 ### Fixed

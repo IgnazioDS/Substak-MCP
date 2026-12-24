@@ -8,6 +8,8 @@ from urllib.parse import quote, urlparse
 
 import aiohttp
 
+from src.utils.public_fetch import open_public_url, public_session
+
 
 class DeveloperSurfaceHandler:
     """Access limited documented Substack integration and profile-search surfaces."""
@@ -217,10 +219,8 @@ class DeveloperSurfaceHandler:
 
     async def _fetch_feed_text(self, feed_url: str) -> str:
         """Fetch RSS XML from a public feed URL."""
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=20)
-        ) as session:
-            async with session.get(feed_url) as response:
+        async with public_session(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with open_public_url(session, feed_url) as response:
                 if response.status != 200:
                     raise ValueError(
                         f"Feed request failed with status {response.status}"

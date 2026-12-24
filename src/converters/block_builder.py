@@ -1,13 +1,15 @@
 # ABOUTME: BlockBuilder class for creating Substack JSON block format
 # ABOUTME: Provides methods to create all supported block types with proper structure
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+InlineContent = Union[str, List[Dict[str, Any]]]
 
 
 class BlockBuilder:
     """Builder class for creating Substack JSON blocks"""
 
-    def paragraph(self, content: Union[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+    def paragraph(self, content: InlineContent) -> Dict[str, Any]:
         """Create a paragraph block
 
         Args:
@@ -21,11 +23,11 @@ class BlockBuilder:
 
         return {"type": "paragraph", "content": content}
 
-    def header(self, content: str, level: int) -> Dict[str, Any]:
+    def header(self, content: InlineContent, level: int) -> Dict[str, Any]:
         """Create a header block
 
         Args:
-            content: The header text
+            content: The header text, or a list of formatted text objects
             level: Header level (1-6)
 
         Returns:
@@ -48,14 +50,14 @@ class BlockBuilder:
 
         return {
             "type": header_types[level],
-            "content": [{"type": "text", "content": content}],
+            "content": self.paragraph(content)["content"],
         }
 
-    def unordered_list(self, items: List[str]) -> Dict[str, Any]:
+    def unordered_list(self, items: Sequence[InlineContent]) -> Dict[str, Any]:
         """Create an unordered (bulleted) list
 
         Args:
-            items: List of item strings
+            items: Item strings, or lists of formatted text objects
 
         Returns:
             A bulleted list block dictionary
@@ -68,11 +70,14 @@ class BlockBuilder:
 
         return {"type": "bulleted-list", "content": content}
 
-    def ordered_list(self, items: List[str]) -> Dict[str, Any]:
+    def ordered_list(
+        self, items: Sequence[InlineContent], start: int = 1
+    ) -> Dict[str, Any]:
         """Create an ordered (numbered) list
 
         Args:
-            items: List of item strings
+            items: Item strings, or lists of formatted text objects
+            start: The number of the first item
 
         Returns:
             An ordered list block dictionary
@@ -83,7 +88,8 @@ class BlockBuilder:
                 {"type": "ordered-list-item", "content": [self.paragraph(item)]}
             )
 
-        return {"type": "ordered-list", "content": content}
+        block: Dict[str, Any] = {"type": "ordered-list", "content": content}
+        return block if start == 1 else {**block, "start": start}
 
     def code_block(self, code: str, language: str = "") -> Dict[str, Any]:
         """Create a code block
@@ -97,11 +103,11 @@ class BlockBuilder:
         """
         return {"type": "code", "language": language, "content": code}
 
-    def blockquote(self, content: str) -> Dict[str, Any]:
+    def blockquote(self, content: InlineContent) -> Dict[str, Any]:
         """Create a blockquote
 
         Args:
-            content: The quote text
+            content: The quote text, or a list of formatted text objects
 
         Returns:
             A blockquote block dictionary

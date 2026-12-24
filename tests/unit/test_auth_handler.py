@@ -39,7 +39,6 @@ class TestAuthHandler:
         self._home_patcher.stop()
         self._temp_home.cleanup()
         AuthHandler._client_cache.clear()
-        AuthHandler._cookie_client_resources.clear()
 
     def test_init_with_email_password(self):
         """Test initialization with email and password"""
@@ -168,7 +167,6 @@ class TestAuthHandler:
                 Mock(),
                 datetime.utcnow() - handler._cache_duration - timedelta(seconds=1),
             )
-            handler._cookie_client_resources[handler.publication_url] = Mock()
 
             session_client = Mock()
             with patch.object(
@@ -376,31 +374,6 @@ class TestAuthHandler:
             assert handler._should_clear_stored_token(Exception("403 invalid cookie"))
             assert not handler._should_clear_stored_token(Exception("timeout"))
 
-    @pytest.mark.asyncio
-    async def test_cookie_file_persists_until_cache_clear(self):
-        """Cookie tempfiles should live for the cached client's lifetime."""
-        with patch.dict(
-            os.environ,
-            {
-                "SUBSTACK_SESSION_TOKEN": "test-session-token",
-                "SUBSTACK_PUBLICATION_URL": "https://test.substack.com",
-            },
-        ):
-            handler = AuthHandler()
-            mock_client = Mock()
-
-            with patch(
-                "src.handlers.auth_handler.SubstackApi", return_value=mock_client
-            ):
-                await handler.authenticate()
-
-            resource = AuthHandler._cookie_client_resources[handler.publication_url]
-            assert resource.cookies_path.exists() is True
-
-            handler.clear_cache()
-
-            assert resource.cookies_path.exists() is False
-
     def test_get_headers_with_stored_cookie_jar(self):
         """Test headers include every stored browser auth cookie"""
         with patch.dict(
@@ -470,11 +443,12 @@ class TestAuthHandler:
             with patch(
                 "src.handlers.auth_handler.SubstackApi",
                 side_effect=Exception("bad cookies"),
-            ):
+            ) as substack_api:
                 with pytest.raises(Exception, match="bad cookies"):
                     handler._create_cookie_client({"substack.sid": "cookie"})
 
-            assert AuthHandler._cookie_client_resources == {}
+            cookies_path = substack_api.call_args.kwargs["cookies_path"]
+            assert not os.path.exists(cookies_path)
 
     @pytest.mark.asyncio
     async def test_refresh_token_background_logs_errors(self):

@@ -267,11 +267,17 @@ The server currently registers 29 tools.
 
 ## Notes About Confirmation
 
-High-risk write actions are protected by a server-side confirmation token flow, not just description text.
+High-risk write actions need approval, enforced by the server and not just by description text.
+
+If your MCP client supports [elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation), the server asks **you** directly before every write. The AI never sees or handles the approval.
+
+Other clients use a confirmation token flow:
 
 - First call: request a preview without `confirm_*`.
 - Server response: preview text plus `confirmation_token`.
 - Second call: resend the same arguments with `confirm_*=true` and `confirmation_token=<token>`.
+
+That flow relies on the AI showing you the preview, because the token passes through it. To refuse writes whenever the client cannot ask you directly, set `SUBSTACK_MCP_REQUIRE_HUMAN_APPROVAL=true`.
 
 Protected tools:
 

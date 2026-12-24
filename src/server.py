@@ -3,15 +3,22 @@
 
 import asyncio
 import logging
+import os
 import secrets
 import sys
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from mcp.server import NotificationOptions, Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
-from mcp.types import EmbeddedResource, ImageContent, TextContent, Tool
+from mcp.types import (
+    EmbeddedResource,
+    ImageContent,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from src.handlers.auth_handler import AuthHandler
 from src.handlers.developer_surface_handler import DeveloperSurfaceHandler
@@ -28,6 +35,27 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stderr)],
 )
 logger = logging.getLogger(__name__)
+
+REQUIRE_HUMAN_APPROVAL_ENV = "SUBSTACK_MCP_REQUIRE_HUMAN_APPROVAL"
+TRUE_VALUES = {"1", "true", "yes", "on"}
+CONTENT_PREVIEW_LENGTH = 500
+
+CONFIRMATION_TOKEN_SCHEMA = {
+    "type": "string",
+    "description": "The token from the confirmation preview. Only pass it after the user has seen that preview and approved it in a follow-up message.",
+}
+APPROVAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "approve": {
+            "type": "boolean",
+            "title": "Approve this action",
+            "description": "Nothing changes on Substack unless you approve.",
+            "default": False,
+        }
+    },
+    "required": ["approve"],
+}
 
 
 class SubstackMCPServer:
@@ -162,9 +190,10 @@ class SubstackMCPServer:
 
         return None
 
-    def _consume_confirmation_token(self, token: str) -> None:
+    def _consume_confirmation_token(self, token: Optional[str]) -> None:
         """Consume a confirmation token after a successful write action."""
-        self._confirmation_tokens.pop(token, None)
+        if token:
+            self._confirmation_tokens.pop(token, None)
 
     def _confirmation_message(
         self, header: str, detail_lines: List[str], confirm_field: str, token: str
@@ -179,6 +208,103 @@ class SubstackMCPServer:
         lines.append("This token expires in 5 minutes and can be used once.")
         return "\n".join(lines)
 
+    def _client_can_ask_person(self) -> bool:
+        """Check whether the connected client can show an approval form."""
+        try:
+            client_params = self.server.request_context.session.client_params
+        except LookupError:
+            return False
+        if client_params is None or client_params.capabilities.elicitation is None:
+            return False
+        elicitation = client_params.capabilities.elicitation
+        # A client that only declares URL prompts cannot show a form
+        form = getattr(elicitation, "form", None)
+        return form is not None or getattr(elicitation, "url", None) is None
+
+    async def _ask_person(self, message: str) -> bool:
+        """Ask the person using the client to approve a write action."""
+        context = self.server.request_context
+        answer = await context.session.elicit(
+            message=message,
+            requestedSchema=APPROVAL_SCHEMA,
+            related_request_id=context.request_id,
+        )
+        if answer.action != "accept" or not answer.content:
+            return False
+        return answer.content.get("approve") is True
+
+    async def _approve_write(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        confirm_field: str,
+        header: str,
+        describe: Callable[[], List[str]],
+    ) -> Optional[str]:
+        """Get approval for a write action.
+
+        Clients that can prompt the person always do, whatever the model passed.
+        Other clients use the confirmation token flow, unless strict mode is on.
+
+        Args:
+            tool_name: The write tool being called
+            arguments: The tool arguments
+            confirm_field: The tool's confirmation flag
+            header: Heading of the confirmation preview
+            describe: Builds the lines describing the action
+
+        Returns:
+            None when approved, otherwise the message to return to the client
+
+        Raises:
+            ValueError: If the confirmation is invalid or no person can be asked
+        """
+        if self._client_can_ask_person():
+            message = "\n".join([header, "", *describe()])
+            if await self._ask_person(message):
+                return None
+            return "Not approved: the user did not approve this action, so nothing was changed."
+
+        if os.getenv(REQUIRE_HUMAN_APPROVAL_ENV, "").strip().lower() in TRUE_VALUES:
+            raise ValueError(
+                f"{REQUIRE_HUMAN_APPROVAL_ENV} is on, but this MCP client cannot ask "
+                "the user for approval. Nothing was changed."
+            )
+
+        if arguments.get(confirm_field, False):
+            error = self._validate_confirmation_token(
+                tool_name, arguments, confirm_field
+            )
+            if error:
+                raise ValueError(error.removeprefix("Error: "))
+            return None
+
+        details = describe()
+        token = self._issue_confirmation_token(tool_name, arguments, confirm_field)
+        return self._confirmation_message(header, details, confirm_field, token)
+
+    def _load_draft(self, client: Any, post_id: str) -> Dict[str, Any]:
+        """Load a post for a confirmation preview."""
+        draft = client.get_draft(post_id)
+        if isinstance(draft, str):
+            raise ValueError(f"API error: {draft}")
+        if not isinstance(draft, dict):
+            raise ValueError("Invalid API response")
+        return draft
+
+    def _draft_title(self, draft: Dict[str, Any]) -> str:
+        """Return the title to show for a post."""
+        return draft.get("draft_title") or draft.get("title") or "Untitled"
+
+    def _content_preview(self, content: str) -> str:
+        """Shorten content for a confirmation preview."""
+        if len(content) <= CONTENT_PREVIEW_LENGTH:
+            return content
+        return (
+            f"{content[:CONTENT_PREVIEW_LENGTH]}... "
+            f"[{len(content)} characters in total]"
+        )
+
     def _register_handlers(self) -> None:
         """Register all handlers with the MCP server"""
 
@@ -189,6 +315,9 @@ class SubstackMCPServer:
                 Tool(
                     name="create_formatted_post",
                     description="Create a new formatted draft post on Substack. Supports full markdown formatting. IMPORTANT: You MUST ALWAYS ask the user to confirm creation in a follow-up message BEFORE calling this tool with confirm_create=true. Never set confirm_create=true on the first request, even if the user explicitly asks to create. This ensures users have time to review the content before creating.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=False
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -209,6 +338,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["title", "content"],
                     },
@@ -216,6 +346,9 @@ class SubstackMCPServer:
                 Tool(
                     name="update_post",
                     description="Update an existing Substack draft post. WARNING: This tool COMPLETELY REPLACES the specified fields - it does NOT make partial edits. If you provide content, it will REPLACE ALL existing content. To make small edits, first use get_post_content to read the current content, make your changes, then provide the ENTIRE updated content. IMPORTANT: You MUST ALWAYS ask the user to confirm updates in a follow-up message BEFORE calling this tool with confirm_update=true. Never set confirm_update=true on the first request.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=True
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -240,6 +373,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["post_id"],
                     },
@@ -247,6 +381,9 @@ class SubstackMCPServer:
                 Tool(
                     name="publish_post",
                     description="Publish a draft post immediately to your Substack publication. This makes the post live on your publication, but delivery behavior still depends on how Substack handles the publish call for your account. IMPORTANT: You MUST ALWAYS ask the user to confirm publishing in a follow-up message BEFORE calling this tool with confirm_publish=true. Never set confirm_publish=true on the first request, even if the user explicitly asks to publish. This action cannot be easily undone.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=True
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -259,6 +396,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["post_id"],
                     },
@@ -266,6 +404,9 @@ class SubstackMCPServer:
                 Tool(
                     name="schedule_post",
                     description="Schedule a draft post for future publication on Substack. This relies on a reverse-engineered private endpoint and should be treated as best-effort until verified on your publication. IMPORTANT: You MUST ALWAYS ask the user to confirm scheduling in a follow-up message BEFORE calling this tool with confirm_schedule=true. Never set confirm_schedule=true on the first request.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=True
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -292,6 +433,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["post_id", "scheduled_at"],
                     },
@@ -341,6 +483,9 @@ class SubstackMCPServer:
                 Tool(
                     name="delete_draft",
                     description="Delete a draft post. IMPORTANT: You MUST ALWAYS ask the user to confirm deletion in a follow-up message BEFORE calling this tool with confirm_delete=true. Never set confirm_delete=true on the first request, even if the user explicitly asks to delete. This ensures users have time to reconsider this permanent action.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=True
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -353,6 +498,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["post_id"],
                     },
@@ -402,6 +548,9 @@ class SubstackMCPServer:
                 Tool(
                     name="duplicate_post",
                     description="Create a copy of an existing post as a new draft. Perfect for using posts as templates. IMPORTANT: You MUST ALWAYS ask the user to confirm duplication in a follow-up message BEFORE calling this tool with confirm_duplicate=true. Never set confirm_duplicate=true on the first request, even if the user explicitly asks to duplicate.",
+                    annotations=ToolAnnotations(
+                        readOnlyHint=False, destructiveHint=False
+                    ),
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -418,6 +567,7 @@ class SubstackMCPServer:
                                 "description": "NEVER set to true without explicit user confirmation in a follow-up message. Always false on first call.",
                                 "default": False,
                             },
+                            "confirmation_token": CONFIRMATION_TOKEN_SCHEMA,
                         },
                         "required": ["post_id"],
                     },
@@ -752,6 +902,8 @@ class SubstackMCPServer:
                 raw_posts = await post_handler.list_published(limit=limit)
 
             collected = []
+            loaded_any = False
+            load_error: Optional[Exception] = None
             for post in raw_posts[:limit]:
                 post_id = post.get("id")
                 if not post_id:
@@ -766,7 +918,10 @@ class SubstackMCPServer:
                             "status": full_post.get("status", source),
                         }
                     )
-                except Exception:
+                    loaded_any = True
+                except Exception as e:
+                    logger.warning(f"Could not load post {post_id}: {e}")
+                    load_error = e
                     collected.append(
                         {
                             "id": str(post_id),
@@ -777,6 +932,8 @@ class SubstackMCPServer:
                             "status": "published" if post.get("post_date") else "draft",
                         }
                     )
+            if load_error is not None and not loaded_any:
+                raise load_error
             return collected
 
         @self.server.call_tool()
@@ -786,6 +943,9 @@ class SubstackMCPServer:
             """Handle tool execution"""
             arguments = arguments or {}
             try:
+                if name not in self._dispatch_tool_names:
+                    raise ValueError(f"Unknown tool: {name}")
+
                 if name == "research_substack":
                     result = await self.research_handler.research_substack(
                         query=arguments["query"],
@@ -1084,39 +1244,32 @@ class SubstackMCPServer:
                     return [TextContent(type="text", text="\n".join(lines).strip())]
 
                 if name == "create_formatted_post":
-                    confirm = arguments.get("confirm_create", False)
-                    if not confirm:
-                        content_preview = (
-                            arguments["content"][:200] + "..."
-                            if len(arguments["content"]) > 200
-                            else arguments["content"]
-                        )
-                        token = self._issue_confirmation_token(
-                            name, arguments, "confirm_create"
-                        )
-                        return [
-                            TextContent(
-                                type="text",
-                                text=self._confirmation_message(
-                                    "⚠️ CONFIRMATION REQUIRED ⚠️",
-                                    [
-                                        "You are about to CREATE a new draft:",
-                                        f'- Title: "{arguments["title"]}"',
-                                        f'- Subtitle: "{arguments.get("subtitle", "[none]")}"',
-                                        f"- Content preview: {content_preview}",
-                                        "⚡ This will create a new draft in your Substack account.",
-                                    ],
-                                    "confirm_create",
-                                    token,
-                                ),
+
+                    def describe_create() -> List[str]:
+                        details = [
+                            "You are about to CREATE a new draft:",
+                            f'- Title: "{arguments["title"]}"',
+                            f'- Subtitle: "{arguments.get("subtitle", "[none]")}"',
+                            f"- Content preview: {self._content_preview(arguments['content'])}",
+                        ]
+                        if PostHandler(None).content_has_paywall(arguments["content"]):
+                            details.append(
+                                "- Audience: paid subscribers only, because the content has a paywall"
                             )
+                        return [
+                            *details,
+                            "⚡ This will create a new draft in your Substack account.",
                         ]
 
-                    error = self._validate_confirmation_token(
-                        name, arguments, "confirm_create"
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_create",
+                        "⚠️ CONFIRMATION REQUIRED ⚠️",
+                        describe_create,
                     )
-                    if error:
-                        return [TextContent(type="text", text=error)]
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                 # Authenticate and get client for account-specific tools
                 client = await self._get_authenticated_client()
@@ -1137,7 +1290,9 @@ class SubstackMCPServer:
                         subtitle=arguments.get("subtitle"),
                         content_type="markdown",
                     )
-                    self._consume_confirmation_token(arguments["confirmation_token"])
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
                     return [
                         TextContent(
                             type="text",
@@ -1146,75 +1301,41 @@ class SubstackMCPServer:
                     ]
 
                 elif name == "update_post":
-                    confirm = arguments.get("confirm_update", False)
-                    if confirm:
-                        error = self._validate_confirmation_token(
-                            name, arguments, "confirm_update"
-                        )
-                        if error:
-                            return [TextContent(type="text", text=error)]
 
-                    if not confirm:
-                        # Get the draft details to show what will be updated
-                        try:
-                            draft = client.get_draft(arguments["post_id"])
-
-                            # Check if API returned a string error
-                            if isinstance(draft, str):
-                                raise ValueError(f"API error: {draft}")
-                            if not isinstance(draft, dict):
-                                raise ValueError("Invalid API response")
-
-                            current_title = (
-                                draft.get("draft_title")
-                                or draft.get("title")
-                                or "Untitled"
+                    def describe_update() -> List[str]:
+                        draft = self._load_draft(client, arguments["post_id"])
+                        changes = []
+                        if arguments.get("title"):
+                            changes.append(f"- Title: \"{arguments['title']}\"")
+                        if arguments.get("subtitle") is not None:
+                            changes.append(f"- Subtitle: \"{arguments['subtitle']}\"")
+                        if arguments.get("content"):
+                            content = arguments["content"]
+                            changes.append(
+                                f"- Content (replaces everything): {self._content_preview(content)}"
                             )
-
-                            changes = []
-                            if arguments.get("title"):
-                                changes.append(f"- Title: \"{arguments['title']}\"")
-                            if arguments.get("subtitle") is not None:
+                            if PostHandler(client).adds_paid_audience(draft, content):
                                 changes.append(
-                                    f"- Subtitle: \"{arguments['subtitle']}\""
+                                    "- Audience: changes to paid subscribers only, because the new content has a paywall"
                                 )
-                            if arguments.get("content"):
-                                changes.append("- Content: [new content provided]")
+                        changes_text = "\n".join(changes) or "- No changes specified"
+                        return [
+                            "You are about to UPDATE this draft:",
+                            f'- Post: "{self._draft_title(draft)}"',
+                            f"- Changes:\n{changes_text}",
+                            "⚡ This will ONLY update the fields listed above.",
+                            "⚡ Other fields will remain unchanged.",
+                        ]
 
-                            changes_text = (
-                                "\n".join(changes)
-                                if changes
-                                else "- No changes specified"
-                            )
-
-                            token = self._issue_confirmation_token(
-                                name, arguments, "confirm_update"
-                            )
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=self._confirmation_message(
-                                        "⚠️ CONFIRMATION REQUIRED ⚠️",
-                                        [
-                                            "You are about to UPDATE this draft:",
-                                            f'- Post: "{current_title}"',
-                                            f"- Changes:\n{changes_text}",
-                                            "⚡ This will ONLY update the fields listed above.",
-                                            "⚡ Other fields (like content) will remain unchanged.",
-                                        ],
-                                        "confirm_update",
-                                        token,
-                                    ),
-                                )
-                            ]
-                        except Exception as e:
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=f"⚠️ Error getting draft details: {str(e)}\n\n"
-                                    f"Cannot proceed with update without confirmation.",
-                                )
-                            ]
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_update",
+                        "⚠️ CONFIRMATION REQUIRED ⚠️",
+                        describe_update,
+                    )
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                     # Proceed with update
                     post_handler = PostHandler(client)
@@ -1225,7 +1346,9 @@ class SubstackMCPServer:
                         subtitle=arguments.get("subtitle"),
                         content_type="markdown",
                     )
-                    self._consume_confirmation_token(arguments["confirmation_token"])
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
                     return [
                         TextContent(
                             type="text",
@@ -1234,73 +1357,47 @@ class SubstackMCPServer:
                     ]
 
                 elif name == "publish_post":
-                    confirm = arguments.get("confirm_publish", False)
-                    if confirm:
-                        error = self._validate_confirmation_token(
-                            name, arguments, "confirm_publish"
-                        )
-                        if error:
-                            return [TextContent(type="text", text=error)]
 
-                    if not confirm:
-                        # Get the draft details to show what will be published
+                    def describe_publish() -> List[str]:
+                        draft = self._load_draft(client, arguments["post_id"])
+
+                        # Check subscriber count if possible
+                        pub_info = "- Subscribers: [count unavailable]"
                         try:
-                            draft = client.get_draft(arguments["post_id"])
-
-                            # Check if API returned a string error
-                            if isinstance(draft, str):
-                                raise ValueError(f"API error: {draft}")
-                            if not isinstance(draft, dict):
-                                raise ValueError("Invalid API response")
-
-                            title = (
-                                draft.get("draft_title")
-                                or draft.get("title")
-                                or "Untitled"
-                            )
-
-                            # Check subscriber count if possible
-                            try:
-                                sections = client.get_sections()
-                                pub_info = f"- Subscribers: {sections[0].get('subscriber_count', 'unknown')}"
-                            except:
-                                pub_info = "- Subscribers: [count unavailable]"
-
-                            token = self._issue_confirmation_token(
-                                name, arguments, "confirm_publish"
-                            )
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=self._confirmation_message(
-                                        "⚠️ CONFIRMATION REQUIRED ⚠️",
-                                        [
-                                            "You are about to PUBLISH this draft:",
-                                            f'- Post: "{title}"',
-                                            pub_info,
-                                            "- Action: Publish immediately and send to all subscribers",
-                                            "⚡ This CANNOT be undone and will send emails to all subscribers.",
-                                        ],
-                                        "confirm_publish",
-                                        token,
-                                    ),
+                            stats = client.get_publication_subscriber_stats()
+                            if stats["available"]:
+                                pub_info = (
+                                    f"- Subscribers: {stats['total_subscribers']}"
                                 )
-                            ]
                         except Exception as e:
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=f"⚠️ Error getting draft details: {str(e)}\n\n"
-                                    f"Cannot proceed with publishing without confirmation.",
-                                )
-                            ]
+                            logger.info(f"Subscriber count unavailable: {e}")
+
+                        return [
+                            "You are about to PUBLISH this draft:",
+                            f'- Post: "{self._draft_title(draft)}"',
+                            pub_info,
+                            "- Action: Publish immediately and send to all subscribers",
+                            "⚡ This CANNOT be undone and will send emails to all subscribers.",
+                        ]
+
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_publish",
+                        "⚠️ CONFIRMATION REQUIRED ⚠️",
+                        describe_publish,
+                    )
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                     # Proceed with publishing
                     post_handler = PostHandler(client)
                     result = await post_handler.publish_draft(
                         post_id=arguments["post_id"]
                     )
-                    self._consume_confirmation_token(arguments["confirmation_token"])
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
                     return [
                         TextContent(
                             type="text",
@@ -1309,61 +1406,27 @@ class SubstackMCPServer:
                     ]
 
                 elif name == "schedule_post":
-                    confirm = arguments.get("confirm_schedule", False)
-                    if confirm:
-                        error = self._validate_confirmation_token(
-                            name, arguments, "confirm_schedule"
-                        )
-                        if error:
-                            return [TextContent(type="text", text=error)]
 
-                    if not confirm:
-                        try:
-                            draft = client.get_draft(arguments["post_id"])
+                    def describe_schedule() -> List[str]:
+                        draft = self._load_draft(client, arguments["post_id"])
+                        return [
+                            "You are about to SCHEDULE this draft:",
+                            f'- Post: "{self._draft_title(draft)}"',
+                            f"- Publish time: {arguments['scheduled_at']}",
+                            f"- Access audience: {arguments.get('post_audience', 'everyone')}",
+                            f"- Email audience: {arguments.get('email_audience', 'everyone')}",
+                            "⚡ This will queue the post for future publication.",
+                        ]
 
-                            if isinstance(draft, str):
-                                raise ValueError(f"API error: {draft}")
-                            if not isinstance(draft, dict):
-                                raise ValueError("Invalid API response")
-
-                            title = (
-                                draft.get("draft_title")
-                                or draft.get("title")
-                                or "Untitled"
-                            )
-                            scheduled_at = arguments["scheduled_at"]
-                            post_audience = arguments.get("post_audience", "everyone")
-                            email_audience = arguments.get("email_audience", "everyone")
-
-                            token = self._issue_confirmation_token(
-                                name, arguments, "confirm_schedule"
-                            )
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=self._confirmation_message(
-                                        "⚠️ CONFIRMATION REQUIRED ⚠️",
-                                        [
-                                            "You are about to SCHEDULE this draft:",
-                                            f'- Post: "{title}"',
-                                            f"- Publish time: {scheduled_at}",
-                                            f"- Access audience: {post_audience}",
-                                            f"- Email audience: {email_audience}",
-                                            "⚡ This will queue the post for future publication.",
-                                        ],
-                                        "confirm_schedule",
-                                        token,
-                                    ),
-                                )
-                            ]
-                        except Exception as e:
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=f"⚠️ Error getting draft details: {str(e)}\n\n"
-                                    f"Cannot proceed with scheduling without confirmation.",
-                                )
-                            ]
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_schedule",
+                        "⚠️ CONFIRMATION REQUIRED ⚠️",
+                        describe_schedule,
+                    )
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                     post_handler = PostHandler(client)
                     result = await post_handler.schedule_draft(
@@ -1372,7 +1435,9 @@ class SubstackMCPServer:
                         post_audience=arguments.get("post_audience", "everyone"),
                         email_audience=arguments.get("email_audience", "everyone"),
                     )
-                    self._consume_confirmation_token(arguments["confirmation_token"])
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
                     schedules = result.get("postSchedules") or []
                     next_schedule = schedules[0] if schedules else {}
                     scheduled_time = (
@@ -1389,7 +1454,6 @@ class SubstackMCPServer:
                     ]
 
                 elif name == "list_drafts":
-                    logger.info(f"list_drafts called with arguments: {arguments}")
                     post_handler = PostHandler(client)
                     drafts = await post_handler.list_drafts(
                         limit=arguments.get("limit", 10)
@@ -1407,8 +1471,6 @@ class SubstackMCPServer:
                     response_text = f"Found {len(drafts)} drafts:\n" + "\n".join(
                         draft_list
                     )
-                    logger.info(f"Returning response: {response_text[:100]}...")
-
                     return [TextContent(type="text", text=response_text)]
 
                 elif name == "list_scheduled_posts":
@@ -1448,82 +1510,41 @@ class SubstackMCPServer:
 
                 elif name == "delete_draft":
                     post_id = arguments["post_id"]
-                    confirm = arguments.get("confirm_delete", False)
-                    if confirm:
-                        error = self._validate_confirmation_token(
-                            name, arguments, "confirm_delete"
-                        )
-                        if error:
-                            return [TextContent(type="text", text=error)]
 
-                    if not confirm:
-                        # First call - get draft details and show warning
-                        try:
-                            draft = client.get_draft(post_id)
-                            if isinstance(draft, dict):
-                                title = (
-                                    draft.get("draft_title")
-                                    or draft.get("title")
-                                    or "Untitled"
-                                )
-                            else:
-                                title = "Unknown Title"
-                        except:
-                            title = "Unknown Title"
-
-                        token = self._issue_confirmation_token(
-                            name, arguments, "confirm_delete"
-                        )
+                    def describe_delete() -> List[str]:
+                        draft = self._load_draft(client, post_id)
                         return [
-                            TextContent(
-                                type="text",
-                                text=self._confirmation_message(
-                                    "⚠️ DELETION CONFIRMATION REQUIRED ⚠️",
-                                    [
-                                        "You are about to permanently delete:",
-                                        f'📄 Title: "{title}"',
-                                        f"🆔 ID: {post_id}",
-                                        "This action CANNOT be undone.",
-                                    ],
-                                    "confirm_delete",
-                                    token,
-                                ),
-                            )
+                            "You are about to permanently delete:",
+                            f'📄 Title: "{self._draft_title(draft)}"',
+                            f"🆔 ID: {post_id}",
+                            "This action CANNOT be undone.",
                         ]
+
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_delete",
+                        "⚠️ DELETION CONFIRMATION REQUIRED ⚠️",
+                        describe_delete,
+                    )
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                     # Confirmation received - proceed with deletion
-                    try:
-                        draft = client.get_draft(post_id)
+                    title = self._draft_title(self._load_draft(client, post_id))
+                    client.delete_draft(post_id)
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
 
-                        if isinstance(draft, str):
-                            raise ValueError(f"API error: {draft}")
-                        if not isinstance(draft, dict):
-                            raise ValueError("Invalid API response")
-
-                        title = (
-                            draft.get("draft_title") or draft.get("title") or "Untitled"
+                    return [
+                        TextContent(
+                            type="text",
+                            text=f"✅ Draft deleted successfully!\n\n"
+                            f"Deleted: {title}\n"
+                            f"ID: {post_id}",
                         )
-
-                        client.delete_draft(post_id)
-                        self._consume_confirmation_token(
-                            arguments["confirmation_token"]
-                        )
-
-                        return [
-                            TextContent(
-                                type="text",
-                                text=f"✅ Draft deleted successfully!\n\n"
-                                f"Deleted: {title}\n"
-                                f"ID: {post_id}",
-                            )
-                        ]
-
-                    except Exception as e:
-                        return [
-                            TextContent(
-                                type="text", text=f"❌ Failed to delete draft: {str(e)}"
-                            )
-                        ]
+                    ]
 
                 elif name == "list_published":
                     post_handler = PostHandler(client)
@@ -1620,54 +1641,30 @@ class SubstackMCPServer:
                     logger.debug(
                         f"Creating PostHandler for duplicate_post with client type: {type(client)}"
                     )
-                    confirm = arguments.get("confirm_duplicate", False)
-                    if confirm:
-                        error = self._validate_confirmation_token(
-                            name, arguments, "confirm_duplicate"
+
+                    def describe_duplicate() -> List[str]:
+                        original_title = self._draft_title(
+                            self._load_draft(client, arguments["post_id"])
                         )
-                        if error:
-                            return [TextContent(type="text", text=error)]
+                        new_title = (
+                            arguments.get("new_title") or f"Copy of {original_title}"
+                        )
+                        return [
+                            "You are about to DUPLICATE this post:",
+                            f'- Original: "{original_title}"',
+                            f'- New draft title: "{new_title}"',
+                            "⚡ This will create a new draft with the same content.",
+                        ]
 
-                    if not confirm:
-                        # Get the post details to show what will be duplicated
-                        try:
-                            post = client.get_draft(arguments["post_id"])
-                            original_title = (
-                                post.get("draft_title")
-                                or post.get("title")
-                                or "Untitled"
-                            )
-                            new_title = arguments.get(
-                                "new_title", f"Copy of {original_title}"
-                            )
-
-                            token = self._issue_confirmation_token(
-                                name, arguments, "confirm_duplicate"
-                            )
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=self._confirmation_message(
-                                        "⚠️ CONFIRMATION REQUIRED ⚠️",
-                                        [
-                                            "You are about to DUPLICATE this post:",
-                                            f'- Original: "{original_title}"',
-                                            f'- New draft title: "{new_title}"',
-                                            "⚡ This will create a new draft with the same content.",
-                                        ],
-                                        "confirm_duplicate",
-                                        token,
-                                    ),
-                                )
-                            ]
-                        except Exception as e:
-                            return [
-                                TextContent(
-                                    type="text",
-                                    text=f"⚠️ Error getting post details: {str(e)}\n\n"
-                                    f"Cannot proceed with duplication without confirmation.",
-                                )
-                            ]
+                    refusal = await self._approve_write(
+                        name,
+                        arguments,
+                        "confirm_duplicate",
+                        "⚠️ CONFIRMATION REQUIRED ⚠️",
+                        describe_duplicate,
+                    )
+                    if refusal:
+                        return [TextContent(type="text", text=refusal)]
 
                     # Proceed with duplication
                     post_handler = PostHandler(client)
@@ -1675,7 +1672,9 @@ class SubstackMCPServer:
                         post_id=arguments["post_id"],
                         new_title=arguments.get("new_title"),
                     )
-                    self._consume_confirmation_token(arguments["confirmation_token"])
+                    self._consume_confirmation_token(
+                        arguments.get("confirmation_token")
+                    )
 
                     return [
                         TextContent(
@@ -1714,128 +1713,100 @@ class SubstackMCPServer:
                     return [TextContent(type="text", text="\n".join(section_list))]
 
                 elif name == "get_subscriber_count":
-                    try:
-                        post_handler = PostHandler(client)
-                        result = await post_handler.get_subscriber_count()
+                    post_handler = PostHandler(client)
+                    result = await post_handler.get_subscriber_count()
 
-                        if result.get("available"):
-                            details = [
-                                "📊 Subscriber Statistics",
-                                f"{'=' * 50}",
-                                f"Total Subscribers: {result['total_subscribers']:,}",
-                                f"Publication: {result['publication_url']}",
-                            ]
-                            if result.get("source"):
-                                details.append(f"Source: {result['source']}")
-                            return [TextContent(type="text", text="\n".join(details))]
-
-                        return [
-                            TextContent(
-                                type="text",
-                                text=(
-                                    "📊 Subscriber Statistics\n"
-                                    f"{'=' * 50}\n"
-                                    "Subscriber count is currently unavailable.\n"
-                                    f"Publication: {result['publication_url']}\n"
-                                    f"Reason: {result.get('reason') or 'Unknown'}\n"
-                                    f"Checked Sources: {', '.join(result.get('checked_sources', [])) or 'none'}"
-                                ),
-                            )
+                    if result.get("available"):
+                        details = [
+                            "📊 Subscriber Statistics",
+                            f"{'=' * 50}",
+                            f"Total Subscribers: {result['total_subscribers']:,}",
+                            f"Publication: {result['publication_url']}",
                         ]
-                    except ValueError as e:
-                        return [TextContent(type="text", text=f"❌ {str(e)}")]
-                    except Exception as e:
-                        logger.error(
-                            f"Unexpected error in get_subscriber_count: {str(e)}, type: {type(e)}"
+                        if result.get("source"):
+                            details.append(f"Source: {result['source']}")
+                        return [TextContent(type="text", text="\n".join(details))]
+
+                    return [
+                        TextContent(
+                            type="text",
+                            text=(
+                                "📊 Subscriber Statistics\n"
+                                f"{'=' * 50}\n"
+                                "Subscriber count is currently unavailable.\n"
+                                f"Publication: {result['publication_url']}\n"
+                                f"Reason: {result.get('reason') or 'Unknown'}\n"
+                                f"Checked Sources: {', '.join(result.get('checked_sources', [])) or 'none'}"
+                            ),
                         )
-                        return [
-                            TextContent(
-                                type="text",
-                                text=f"❌ Failed to get subscriber count: {str(e)}",
-                            )
-                        ]
+                    ]
 
                 elif name == "preview_draft":
-                    try:
-                        post_handler = PostHandler(client)
-                        result = await post_handler.preview_draft(arguments["post_id"])
+                    post_handler = PostHandler(client)
+                    result = await post_handler.preview_draft(arguments["post_id"])
 
-                        preview_text = []
-                        preview_text.append("🔗 Preview Generated")
-                        preview_text.append("=" * 50)
-                        preview_text.append(f"Post ID: {result['post_id']}")
+                    preview_text = []
+                    preview_text.append("🔗 Preview Generated")
+                    preview_text.append("=" * 50)
+                    preview_text.append(f"Post ID: {result['post_id']}")
 
-                        # Show the title if available
-                        if result.get("title"):
-                            preview_text.append(f"Title: {result['title']}")
+                    # Show the title if available
+                    if result.get("title"):
+                        preview_text.append(f"Title: {result['title']}")
 
-                        # Show if it's published
-                        if result.get("is_published"):
-                            preview_text.append("Status: Published")
+                    # Show if it's published
+                    if result.get("is_published"):
+                        preview_text.append("Status: Published")
+                    else:
+                        preview_text.append("Status: Draft")
+
+                    # Show the preview URL prominently
+                    if result.get("preview_url"):
+                        preview_text.append("")
+
+                        # Show the URL on its own line for easy copying
+                        if "/publish/post/" in result["preview_url"] and not result.get(
+                            "is_published"
+                        ):
+                            preview_text.append("📋 AUTHOR-ONLY PREVIEW URL:")
+                        elif result.get("is_published"):
+                            preview_text.append("📋 PUBLISHED POST URL:")
                         else:
-                            preview_text.append("Status: Draft")
+                            preview_text.append("📋 PREVIEW URL:")
 
-                        # Show the preview URL prominently
-                        if result.get("preview_url"):
-                            preview_text.append("")
+                        preview_text.append("")
+                        preview_text.append(result["preview_url"])
+                        preview_text.append("")
 
-                            # Show the URL on its own line for easy copying
-                            if "/publish/post/" in result[
-                                "preview_url"
-                            ] and not result.get("is_published"):
-                                preview_text.append("📋 AUTHOR-ONLY PREVIEW URL:")
-                            elif result.get("is_published"):
-                                preview_text.append("📋 PUBLISHED POST URL:")
-                            else:
-                                preview_text.append("📋 PREVIEW URL:")
-
-                            preview_text.append("")
-                            preview_text.append(result["preview_url"])
-                            preview_text.append("")
-
-                            # Add appropriate instructions
-                            if "/publish/post/" in result[
-                                "preview_url"
-                            ] and not result.get("is_published"):
-                                preview_text.append(
-                                    "⚠️ This is an author-only preview link"
-                                )
-                                preview_text.append(
-                                    "⚠️ You must be logged in as the author to view it"
-                                )
-                                preview_text.append(
-                                    "⚠️ This link CANNOT be shared for feedback"
-                                )
-                                preview_text.append("")
-                                preview_text.append(
-                                    "ℹ️ Shareable preview links are not currently supported"
-                                )
-                            elif result.get("is_published"):
-                                preview_text.append("ℹ️ This post is already published")
-                                preview_text.append(
-                                    "ℹ️ Anyone with this link can read it"
-                                )
-                        else:
+                        # Add appropriate instructions
+                        if "/publish/post/" in result["preview_url"] and not result.get(
+                            "is_published"
+                        ):
+                            preview_text.append(
+                                "⚠️ This is an author-only preview link"
+                            )
+                            preview_text.append(
+                                "⚠️ You must be logged in as the author to view it"
+                            )
+                            preview_text.append(
+                                "⚠️ This link CANNOT be shared for feedback"
+                            )
                             preview_text.append("")
                             preview_text.append(
-                                result.get(
-                                    "message", "Preview generated but URL not available"
-                                )
+                                "ℹ️ Shareable preview links are not currently supported"
                             )
-
-                        return [TextContent(type="text", text="\n".join(preview_text))]
-                    except ValueError as e:
-                        return [TextContent(type="text", text=f"❌ {str(e)}")]
-                    except Exception as e:
-                        logger.error(
-                            f"Unexpected error in preview_draft: {str(e)}, type: {type(e)}"
+                        elif result.get("is_published"):
+                            preview_text.append("ℹ️ This post is already published")
+                            preview_text.append("ℹ️ Anyone with this link can read it")
+                    else:
+                        preview_text.append("")
+                        preview_text.append(
+                            result.get(
+                                "message", "Preview generated but URL not available"
+                            )
                         )
-                        return [
-                            TextContent(
-                                type="text",
-                                text=f"❌ Failed to generate preview: {str(e)}",
-                            )
-                        ]
+
+                    return [TextContent(type="text", text="\n".join(preview_text))]
 
                 elif name == "analyze_my_posts":
                     posts = await collect_account_posts(
@@ -1982,11 +1953,12 @@ class SubstackMCPServer:
                     return [TextContent(type="text", text="\n".join(lines).strip())]
 
                 else:
-                    return [TextContent(type="text", text=f"Unknown tool: {name}")]
+                    raise ValueError(f"Unknown tool: {name}")
 
             except Exception as e:
                 logger.error(f"Error executing tool {name}: {e}")
-                return [TextContent(type="text", text=f"Error: {str(e)}")]
+                # Raising is what makes the SDK flag the result as an error
+                raise ValueError(f"Error: {str(e)}") from e
 
         self._dispatch_tool_names = self._build_dispatch_tool_names()
         self._listed_tool_names = self._dispatch_tool_names

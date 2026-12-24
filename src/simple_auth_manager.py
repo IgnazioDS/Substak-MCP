@@ -119,7 +119,7 @@ class SimpleAuthManager:
         self.auth_file.write_text(json.dumps(auth_data, indent=2))
         os.chmod(self.auth_file, 0o600)
 
-        logger.info(f"Token stored securely for {email} at {self.publication_url}")
+        logger.info(f"Token stored securely for {self.publication_url}")
 
     def _get_valid_auth_data(self) -> Optional[Dict[str, Any]]:
         """Read stored auth metadata if the local expiry window is still valid."""
@@ -176,7 +176,7 @@ class SimpleAuthManager:
             encrypted_token = base64.b64decode(auth_data["token"].encode())
             token = self.cipher.decrypt(encrypted_token).decode()
 
-            logger.info(f"Retrieved valid token for {auth_data['email']}")
+            logger.info(f"Retrieved valid token for {self.publication_url}")
             return token
 
         except Exception as e:
