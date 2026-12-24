@@ -1,6 +1,6 @@
 # Confirmation System
 
-High-risk write actions are protected by a two-call confirmation flow enforced in `src/server.py`.
+High-risk write actions need approval, enforced in `src/server.py`. How it is collected depends on what the MCP client supports.
 
 ## Protected tools
 
@@ -11,7 +11,15 @@ High-risk write actions are protected by a two-call confirmation flow enforced i
 - `duplicate_post`
 - `delete_draft`
 
-## Flow
+## Clients that can ask the user
+
+When the client declares form support for MCP elicitation, the server sends the preview straight to the user and waits for their answer. It does this on every write, whatever `confirm_*` or `confirmation_token` values the model passes. Declining, cancelling, or leaving `approve` unticked changes nothing on Substack.
+
+## Strict mode
+
+Set `SUBSTACK_MCP_REQUIRE_HUMAN_APPROVAL=true` to refuse writes when the client cannot ask the user. It is off by default, because clients without elicitation could not write at all.
+
+## Token flow for other clients
 
 ### First call
 
@@ -73,4 +81,4 @@ Second call:
 
 ## Why it exists
 
-Description text alone is not a real safeguard. The token flow prevents a client from blindly calling a destructive tool with `confirm_*=true` on the first turn.
+Description text alone is not a real safeguard, and neither is the token flow on its own: the token is returned to the model, so a model that ignores its instructions could approve its own action. Elicitation closes that gap. The token flow prevents a client from blindly calling a destructive tool with `confirm_*=true` on the first turn.

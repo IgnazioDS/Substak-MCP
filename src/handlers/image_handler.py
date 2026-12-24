@@ -5,7 +5,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Union
 
-import aiohttp
+from src.utils.public_fetch import open_public_url, public_session
 
 
 class ImageHandler:
@@ -131,8 +131,8 @@ class ImageHandler:
 
     async def _inspect_remote_image(self, url: str) -> tuple[str, Optional[int]]:
         """Validate remote image metadata before asking Substack to fetch it."""
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
+        async with public_session() as session:
+            async with open_public_url(session, url) as response:
                 if response.status != 200:
                     raise Exception(
                         f"Failed to fetch image from {url}: HTTP {response.status}"
@@ -167,8 +167,8 @@ class ImageHandler:
         Raises:
             Exception: If fetch fails
         """
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
+        async with public_session() as session:
+            async with open_public_url(session, url) as response:
                 if response.status != 200:
                     raise Exception(
                         f"Failed to fetch image from {url}: HTTP {response.status}"

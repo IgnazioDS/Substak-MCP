@@ -43,5 +43,6 @@ sequenceDiagram
 ## Notes
 
 - `tools/list` works without account authentication.
-- High-risk write tools use a two-step confirmation token flow enforced in `src/server.py`.
+- High-risk write tools share one approval path in `src/server.py`: MCP elicitation when the client supports it, otherwise a two-step confirmation token flow.
+- User-supplied URLs are fetched through `src/utils/public_fetch.py`, which refuses private and local addresses on every redirect hop.
 - Research tools fetch only public pages, identify themselves with a project User-Agent, rate-limit per host, and check `robots.txt`.

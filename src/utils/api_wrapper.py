@@ -210,8 +210,8 @@ class APIWrapper:
             logger.error(f"get_drafts error: {type(e).__name__}: {str(e)}")
             import traceback
 
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            return []
+            logger.debug(f"Traceback: {traceback.format_exc()}")
+            raise SubstackAPIError(f"Failed to load drafts: {str(e)}") from e
 
     def get_post_management(
         self,
@@ -377,9 +377,14 @@ class APIWrapper:
                 if isinstance(checked_section, dict):
                     sections.append(checked_section)
             return sections
+        except IndexError as e:
+            # The library indexes into an empty list when no publication matches
+            raise SubstackAPIError(
+                "Substack returned no section data for this publication"
+            ) from e
         except Exception as e:
             logger.error(f"get_sections error: {str(e)}")
-            return []
+            raise SubstackAPIError(f"Failed to load sections: {str(e)}") from e
 
     def get_publication_subscriber_count(self) -> int:
         """Get subscriber count with error handling"""
@@ -429,6 +434,7 @@ class APIWrapper:
     def get_publication_subscriber_stats(self) -> Dict[str, Any]:
         """Return subscriber count plus source metadata when available."""
         checked_sources: List[str] = []
+        primary_error: Exception | None = None
 
         try:
             count = self.client.get_publication_subscriber_count()
@@ -444,6 +450,7 @@ class APIWrapper:
             checked_sources.append("python_substack")
         except Exception as exc:
             logger.warning("Primary subscriber count lookup failed: %s", exc)
+            primary_error = exc
             checked_sources.append("python_substack")
 
         html_count = self._get_subscriber_count_from_publication_page()
@@ -466,6 +473,11 @@ class APIWrapper:
                 "checked_sources": checked_sources,
             }
 
+        if primary_error is not None:
+            raise SubstackAPIError(
+                f"Failed to get subscriber count: {primary_error}"
+            ) from primary_error
+
         return {
             "available": False,
             "total_subscribers": None,
@@ -475,7 +487,11 @@ class APIWrapper:
         }
 
     def _get_subscriber_count_from_sections(self) -> int | None:
-        sections = self.get_sections()
+        try:
+            sections = self.get_sections()
+        except SubstackAPIError as exc:
+            logger.warning("Section subscriber lookup failed: %s", exc)
+            return None
         if not sections:
             return None
 

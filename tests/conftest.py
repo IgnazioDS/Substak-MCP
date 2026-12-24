@@ -28,11 +28,7 @@ def pytest_collection_modifyitems(config, items):
 def clear_auth_handler_cache():
     """Keep auth client caching from leaking state across tests."""
     AuthHandler._client_cache.clear()
-    for cache_key in list(AuthHandler._cookie_client_resources):
-        AuthHandler._cleanup_cookie_resource(cache_key)
 
     yield
 
     AuthHandler._client_cache.clear()
-    for cache_key in list(AuthHandler._cookie_client_resources):
-        AuthHandler._cleanup_cookie_resource(cache_key)

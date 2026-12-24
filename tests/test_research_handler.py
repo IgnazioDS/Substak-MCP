@@ -627,7 +627,7 @@ async def test_robots_txt_blocks_disallowed_publish_paths():
             return False
 
     class FakeSession:
-        def get(self, url):
+        def get(self, url, **kwargs):
             assert url == "https://example.substack.com/robots.txt"
             return FakeResponse(200, "User-agent: *\nDisallow: /publish\n")
 
@@ -657,11 +657,11 @@ async def test_robots_txt_non_200_and_fetch_errors_default_to_allowed(monkeypatc
             return False
 
     class Non200Session:
-        def get(self, url):
+        def get(self, url, **kwargs):
             return FakeResponse(404)
 
     class ErrorSession:
-        def get(self, url):
+        def get(self, url, **kwargs):
             raise RuntimeError("network down")
 
     monkeypatch.setattr(handler, "_rate_limit_host", AsyncMock())

@@ -2,14 +2,11 @@
 # ABOUTME: Supports automatic token management, refresh, and multiple auth methods
 
 import asyncio
-import atexit
 import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Dict
 from urllib.parse import urlparse
 
@@ -21,27 +18,12 @@ from src.utils.api_wrapper import APIWrapper
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class _CookieClientResource:
-    """Keep the cookie tempfile alive for a cached authenticated client."""
-
-    client: SubstackApi
-    cookies_path: Path
-
-    def cleanup(self) -> None:
-        """Delete the cookie tempfile if it still exists."""
-        if self.cookies_path.exists():
-            self.cookies_path.unlink()
-
-
 class AuthHandler:
     """Handles authentication for Substack API access with automatic token management"""
 
     # Cache for authenticated clients (in-memory for session)
     _client_cache: Dict[str, tuple[SubstackApi, datetime]] = {}
-    _cookie_client_resources: Dict[str, _CookieClientResource] = {}
     _cache_duration = timedelta(minutes=30)  # Cache clients for 30 minutes
-    _atexit_registered = False
 
     def __init__(self) -> None:
         """Initialize the auth handler with automatic token management"""
@@ -64,7 +46,6 @@ class AuthHandler:
 
         # Initialize auth manager for secure token storage (file-based, no keychain)
         self.auth_manager = SimpleAuthManager(self.publication_url)
-        self._register_atexit_cleanup()
 
         # Get credentials from environment (fallback)
         self.email = os.getenv("SUBSTACK_EMAIL")
@@ -127,26 +108,6 @@ class AuthHandler:
         ]
         return any(marker in message for marker in auth_markers)
 
-    @classmethod
-    def _register_atexit_cleanup(cls) -> None:
-        """Register global cookie tempfile cleanup once per process."""
-        if not cls._atexit_registered:
-            atexit.register(cls._cleanup_all_cookie_resources)
-            cls._atexit_registered = True
-
-    @classmethod
-    def _cleanup_cookie_resource(cls, cache_key: str) -> None:
-        """Clean up one cached cookie resource by cache key."""
-        resource = cls._cookie_client_resources.pop(cache_key, None)
-        if resource is not None:
-            resource.cleanup()
-
-    @classmethod
-    def _cleanup_all_cookie_resources(cls) -> None:
-        """Clean up all cached cookie tempfiles."""
-        for cache_key in list(cls._cookie_client_resources):
-            cls._cleanup_cookie_resource(cache_key)
-
     async def authenticate(self) -> SubstackApi:
         """Authenticate and return a Substack client with automatic token management
 
@@ -166,22 +127,19 @@ class AuthHandler:
             else:
                 # Remove expired cache
                 del self._client_cache[cache_key]
-                self._cleanup_cookie_resource(cache_key)
 
         # Try stored token first (from AuthManager)
         stored_cookies = self.auth_manager.get_session_cookies()
         if isinstance(stored_cookies, dict) and stored_cookies.get("substack.sid"):
             try:
                 logger.info("Authenticating with stored session cookies")
-                resource = self._create_cookie_client(stored_cookies)
-                client = resource.client
+                client = self._create_cookie_client(stored_cookies)
 
                 # Wrap the client for better error handling
                 wrapped_client = APIWrapper(client)
 
                 # Cache the wrapped client
                 self._client_cache[cache_key] = (wrapped_client, datetime.utcnow())
-                self._cookie_client_resources[cache_key] = resource
 
                 # Check if token needs refresh
                 if self.auth_manager.needs_refresh():
@@ -200,21 +158,13 @@ class AuthHandler:
         if self.env_session_token:
             try:
                 logger.info("Authenticating with environment session token")
-                session_client = self._create_session_client(self.env_session_token)
-                resource = (
-                    session_client
-                    if isinstance(session_client, _CookieClientResource)
-                    else None
-                )
-                client = session_client.client if resource else session_client
+                client = self._create_session_client(self.env_session_token)
 
                 # Wrap the client for better error handling
                 wrapped_client = APIWrapper(client)
 
                 # Cache the wrapped client
                 self._client_cache[cache_key] = (wrapped_client, datetime.utcnow())
-                if resource is not None:
-                    self._cookie_client_resources[cache_key] = resource
 
                 # Optionally store this token for future use
                 if self.email:  # Only if we know the email
@@ -240,7 +190,6 @@ class AuthHandler:
 
                 # Cache the wrapped client
                 self._client_cache[cache_key] = (wrapped_client, datetime.utcnow())
-                self._cleanup_cookie_resource(cache_key)
 
                 # Try to extract and store the session token for future use
                 # This would require inspecting the client's session, which may not be exposed
@@ -262,7 +211,7 @@ class AuthHandler:
             "Please run 'substack-mcp-setup' to configure authentication."
         )
 
-    def _create_session_client(self, session_token: str) -> _CookieClientResource:
+    def _create_session_client(self, session_token: str) -> SubstackApi:
         """Create a client using session token authentication
 
         Args:
@@ -273,7 +222,7 @@ class AuthHandler:
         """
         return self._create_cookie_client({"substack.sid": session_token})
 
-    def _create_cookie_client(self, cookies: Dict[str, str]) -> _CookieClientResource:
+    def _create_cookie_client(self, cookies: Dict[str, str]) -> SubstackApi:
         """Create a client using browser-authenticated cookies.
 
         Args:
@@ -283,29 +232,19 @@ class AuthHandler:
             A Substack client configured with cookie authentication
         """
 
-        # Save cookies to temporary file with secure permissions
+        # The library only accepts cookies as a file, and reads it on construction,
+        # so the plaintext copy is deleted as soon as the client exists
         fd, cookies_path = tempfile.mkstemp(suffix=".json", text=True)
         try:
-            # Set secure permissions (readable/writable by owner only)
-            os.chmod(cookies_path, 0o600)
-
-            # Write cookies to the file
             with os.fdopen(fd, "w") as f:
+                # Set secure permissions (readable/writable by owner only)
+                os.chmod(cookies_path, 0o600)
                 json.dump(cookies, f)
-        except Exception:
-            os.close(fd)
-            os.unlink(cookies_path)
-            raise
-
-        try:
-            client = SubstackApi(
+            return SubstackApi(
                 cookies_path=cookies_path, publication_url=self.publication_url
             )
-            return _CookieClientResource(client=client, cookies_path=Path(cookies_path))
-        except Exception:
-            if os.path.exists(cookies_path):
-                os.unlink(cookies_path)
-            raise
+        finally:
+            os.unlink(cookies_path)
 
     async def _refresh_token_background(self) -> None:
         """Background task to refresh token before expiry"""
@@ -351,5 +290,4 @@ class AuthHandler:
     def clear_cache(self) -> None:
         """Clear the client cache"""
         self._client_cache.clear()
-        self._cleanup_all_cookie_resources()
         logger.info("Client cache cleared")

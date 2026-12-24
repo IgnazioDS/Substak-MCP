@@ -1,7 +1,11 @@
 # ABOUTME: PostHandler class for managing Substack post operations
 # ABOUTME: Handles creating, updating, publishing, and listing posts with formatting
 
+import copy
+import itertools
+import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -9,10 +13,33 @@ from substack.post import Post
 
 from src.converters.block_builder import BlockBuilder
 from src.converters.html_converter import HTMLConverter
+from src.converters.inline_writer import render_image, render_inline
 from src.converters.markdown_converter import MarkdownConverter
 from src.utils.api_wrapper import SubstackAPIError
 
 logger = logging.getLogger(__name__)
+
+# Plain text can contain "<" and ">", so only complete, known elements count as HTML
+HTML_PATTERN = re.compile(
+    r"</(?:p|div|span|a|b|i|strong|em|code|pre|ul|ol|li|blockquote|figure|table"
+    r"|h[1-6])\s*>|<(?:br|hr|img)\b[^<>]*>",
+    re.IGNORECASE,
+)
+# Code comes first, and a backslash makes a marker plain text, so a marker shown as an example is not taken for a paywall
+PAYWALL_PATTERN = re.compile(
+    r"^[ \t]*(?P<fence>`{3,})[^`\n]*$.*?(?:^[ \t]*(?P=fence)`*[ \t]*$|\Z)|`[^`\n]*`"
+    r"|(?<!\\)(?P<paywall><!--\s*paywall\s*-->)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+BLOCK_SYNTAX_PATTERN = re.compile(r"^(?:#{1,6}\s|>|```|[-*+] |(?:-{3,}|\*{3,}|_{3,})$)")
+HEADING_LEVELS = {
+    "heading-one": 1,
+    "heading-two": 2,
+    "heading-three": 3,
+    "heading-four": 4,
+    "heading-five": 5,
+    "heading-six": 6,
+}
 
 
 class PostHandler:
@@ -104,28 +131,15 @@ class PostHandler:
             )
             # Compare case-insensitively
             if first_block_text.strip().lower() == title.strip().lower():
-                logger.info(
-                    f"Removing duplicate title from content: {first_block_text}"
-                )
+                logger.info("Removing duplicate title from content")
                 blocks = blocks[1:]  # Skip the first block
 
         # Create a Post object as required by python-substack
         # Get user_id from the client
         user_id = self.client.get_user_id()
 
-        # Check if content has paywall markers - if so, set audience to paid subscribers
-        audience = "everyone"  # default
-        paywall_markers = [
-            "<!-- PAYWALL -->",
-            "<!--PAYWALL-->",
-            "<!--paywall-->",
-            "<!-- paywall -->",
-        ]
-        if content_type == "markdown":
-            for marker in paywall_markers:
-                if marker in content:
-                    audience = "only_paid"
-                    break
+        # Substack shows a free preview above the paywall only on paid posts
+        audience = "only_paid" if self._has_paywall(blocks) else "everyone"
 
         # Create Post object
         post = Post(
@@ -240,9 +254,7 @@ class PostHandler:
                     blocks[0].get("content", [])
                 )
                 if first_block_text.strip().lower() == title.strip().lower():
-                    logger.info(
-                        f"Removing duplicate title from updated content: {first_block_text}"
-                    )
+                    logger.info("Removing duplicate title from updated content")
                     blocks = blocks[1:]
 
             # Add blocks to Post object
@@ -256,6 +268,10 @@ class PostHandler:
                 update_data["draft_body"] = temp_draft["draft_body"]
             else:
                 update_data["body"] = temp_draft["draft_body"]  # Same format for both
+
+            # A paywall only takes effect on paid posts; never widen other audiences
+            if self._has_paywall(blocks) and self._is_free_to_all(current_draft):
+                update_data["audience"] = "only_paid"
 
         result = self.client.put_draft(post_id, **update_data)
         if not isinstance(result, dict):
@@ -467,14 +483,9 @@ class PostHandler:
         if managed_posts is not None:
             return managed_posts
 
-        try:
-            raw_result = self.client.get_drafts(limit=min(limit, 25))
-            drafts = list(raw_result)
-            logger.info(f"Fallback draft fetch returned {len(drafts)} drafts")
-            return drafts[:limit]
-        except Exception as e:
-            logger.error(f"Error getting drafts: {type(e).__name__}: {e}")
-            return []
+        drafts = list(self.client.get_drafts(limit=min(limit, 25)))
+        logger.info(f"Fallback draft fetch returned {len(drafts)} drafts")
+        return drafts[:limit]
 
     async def list_published(self, limit: int = 10) -> List[Dict[str, Any]]:
         """List recent published posts
@@ -710,44 +721,6 @@ class PostHandler:
             title = new_title or f"Copy of {original_title}"
             subtitle = original.get("subtitle") or original.get("draft_subtitle", "")
 
-            # Extract content blocks
-            # Safely get body - it could be a dict OR a JSON string
-            body = original.get("body") or original.get("draft_body")
-
-            if isinstance(body, str):
-                # Try to parse JSON string
-                try:
-                    import json
-
-                    parsed_body = json.loads(body)
-                    if isinstance(parsed_body, dict) and "blocks" in parsed_body:
-                        body = parsed_body
-                    else:
-                        # Not the expected format, create a text block
-                        body = {
-                            "blocks": [
-                                {
-                                    "type": "paragraph",
-                                    "content": [{"type": "text", "content": body}],
-                                }
-                            ]
-                        }
-                except (json.JSONDecodeError, ValueError):
-                    # Not JSON, create a text block
-                    body = {
-                        "blocks": [
-                            {
-                                "type": "paragraph",
-                                "content": [{"type": "text", "content": body}],
-                            }
-                        ]
-                    }
-            elif not isinstance(body, dict):
-                logger.warning(f"Original post body is not a dict: {type(body)}")
-                body = {}
-
-            blocks = body.get("blocks", [])
-
             # Create new post with same content
             user_id = self.client.get_user_id()
             post = Post(
@@ -757,8 +730,10 @@ class PostHandler:
                 audience=original.get("audience", "everyone"),
             )
 
-            # Add all blocks to the new post
-            self._add_blocks_to_post(post, blocks)
+            # Copy the original content into the new post
+            self._copy_body_to_post(
+                post, original.get("body") or original.get("draft_body")
+            )
 
             # Create the draft
             result = self.client.post_draft(post.get_draft())
@@ -789,6 +764,41 @@ class PostHandler:
                 f"Unexpected error in duplicate_post for post_id {post_id}: {str(e)}, type: {type(e)}"
             )
             raise ValueError(f"Failed to duplicate post {post_id}: {str(e)}")
+
+    def _copy_body_to_post(self, post: Post, body: Any) -> None:
+        """Copy a stored post body into a Post, whatever format it is stored in
+
+        Raises:
+            ValueError: If the body structure is not recognized
+        """
+        if not body:
+            return
+
+        parsed_body = body
+        if isinstance(body, str):
+            try:
+                parsed_body = json.loads(body)
+            except ValueError:
+                content_type = "html" if HTML_PATTERN.search(body) else "plain"
+                self._add_blocks_to_post(
+                    post, self._convert_content_to_blocks(body, content_type)
+                )
+                return
+
+        if isinstance(parsed_body, dict):
+            if parsed_body.get("type") == "doc":
+                # Native documents are copied verbatim so no node type is lost
+                post.draft_body = copy.deepcopy(parsed_body)
+                return
+            if "blocks" in parsed_body:
+                self._add_blocks_to_post(post, parsed_body["blocks"])
+                return
+        elif isinstance(body, str):
+            # Plain text that happens to be valid JSON, such as "[1]"
+            self._add_blocks_to_post(post, self._plain_text_to_blocks(body))
+            return
+
+        raise ValueError("The post body has an unsupported structure")
 
     async def get_sections(self) -> List[Dict[str, Any]]:
         """Get available sections/categories for organizing posts
@@ -984,8 +994,6 @@ class PostHandler:
 
             # Try to parse it as JSON
             try:
-                import json
-
                 parsed_body = json.loads(body)
 
                 # Check for different JSON structures
@@ -1021,7 +1029,9 @@ class PostHandler:
         # Body is a dict, proceed with block extraction
         logger.debug(f"Body keys: {list(body.keys())[:10]}")
 
-        blocks = body.get("blocks", [])
+        blocks = body.get("blocks") or (
+            body.get("content", []) if body.get("type") == "doc" else []
+        )
         logger.debug(f"Number of blocks: {len(blocks)}")
         if blocks:
             logger.debug(
@@ -1034,13 +1044,12 @@ class PostHandler:
 
             if block_type == "paragraph":
                 text = self._extract_text_from_content(block.get("content", []))
+                if BLOCK_SYNTAX_PATTERN.match(text):
+                    text = f"\\{text}"
                 if text:
                     content_parts.append(text)
 
-            elif (
-                block_type in ["heading-one", "heading-two", "heading-three"]
-                or block_type == "heading"
-            ):
+            elif block_type in HEADING_LEVELS or block_type == "heading":
                 text = self._extract_text_from_content(block.get("content", []))
                 if text:
                     # Check if attrs contains level for new format
@@ -1048,11 +1057,7 @@ class PostHandler:
                         level_num = block["attrs"].get("level", 1)
                         level = "#" * level_num
                     else:
-                        level = {
-                            "heading-one": "#",
-                            "heading-two": "##",
-                            "heading-three": "###",
-                        }.get(block_type, "#")
+                        level = "#" * HEADING_LEVELS.get(block_type, 1)
                     content_parts.append(f"{level} {text}")
 
             elif block_type == "bulleted-list" or block_type == "bullet_list":
@@ -1146,9 +1151,10 @@ class PostHandler:
                         # Always add the bullet point, even if empty
                         content_parts.append(f"• {item_text}")
 
-            elif block_type == "ordered-list":
+            elif block_type in ["ordered-list", "ordered_list"]:
                 items = block.get("content", [])
-                for i, item in enumerate(items, 1):
+                first_number = (block.get("attrs") or {}).get("start") or 1
+                for i, item in enumerate(items, first_number):
                     if isinstance(item, dict):
                         item_text = ""
 
@@ -1238,16 +1244,37 @@ class PostHandler:
                         content_parts.append(f"{i}. {item_text}")
 
             elif block_type == "blockquote":
-                text = self._extract_text_from_content(block.get("content", []))
-                if text:
-                    content_parts.append(f"> {text}")
+                quote = block.get("content", [])
+                quote_parts = quote if isinstance(quote, list) else [quote]
+                if not all(
+                    isinstance(part, dict) and part.get("type") == "paragraph"
+                    for part in quote_parts
+                ):
+                    quote_parts = [quote]
+                quoted = [
+                    self._extract_text_from_content(
+                        part.get("content", []) if isinstance(part, dict) else part
+                    )
+                    for part in quote_parts
+                ]
+                # A bare ">" line separates the paragraphs of a quote
+                quote_text = "\n>\n".join(f"> {text}" for text in quoted if text)
+                if quote_text:
+                    content_parts.append(quote_text)
 
-            elif block_type == "code":
+            elif block_type in ["code", "code_block"]:
                 code = block.get("content", "")
+                if isinstance(code, list):
+                    code = "".join(str(node.get("text", "")) for node in code)
+                language = block.get("language") or (block.get("attrs") or {}).get(
+                    "language"
+                )
                 if code:
-                    content_parts.append(f"```\n{code}\n```")
+                    longest = max(map(len, re.findall(r"`+", code)), default=0)
+                    fence = "`" * max(3, longest + 1)
+                    content_parts.append(f"{fence}{language or ''}\n{code}\n{fence}")
 
-            elif block_type == "hr":
+            elif block_type in ["hr", "horizontal_rule"]:
                 content_parts.append("---")
 
             elif block_type == "paywall":
@@ -1295,7 +1322,13 @@ class PostHandler:
                                 attrs = elem.get("attrs", {})
                                 src = attrs.get("src", "")
                                 alt = attrs.get("alt", "Image")
-                                break
+                                caption_text = attrs.get("title") or ""
+                            elif (
+                                isinstance(elem, dict) and elem.get("type") == "caption"
+                            ):
+                                caption_text = self._extract_text_from_content(
+                                    elem.get("content", [])
+                                )
                     elif isinstance(content_block, dict):
                         # New format: content is an object with type and attrs
                         attrs = content_block.get("attrs", {})
@@ -1322,7 +1355,7 @@ class PostHandler:
                         caption_text = block.get("caption", "")
 
                 # Always add image, even without src
-                content_parts.append(f"![{alt}]({src})")
+                content_parts.append(render_image(src, alt))
                 if caption_text:
                     content_parts.append(f"*{caption_text}*")
 
@@ -1387,43 +1420,46 @@ class PostHandler:
         Returns:
             Blocks with paywall markers inserted
         """
-        # Check for paywall markers (support multiple formats)
-        paywall_markers = [
-            "<!-- PAYWALL -->",
-            "<!--PAYWALL-->",
-            "<!--paywall-->",
-            "<!-- paywall -->",
+        if content_type != "markdown":
+            return blocks
+
+        parts = []
+        part_start = 0
+        for match in PAYWALL_PATTERN.finditer(content):
+            if match.group("paywall"):
+                parts.append(content[part_start : match.start()])
+                part_start = match.end()
+        if not parts:
+            return blocks
+        parts.append(content[part_start:])
+
+        # Only the first marker becomes a paywall
+        new_blocks = [
+            *self.markdown_converter.convert(parts[0]),
+            self.block_builder.paywall(),
         ]
-        paywall_marker = None
+        for part in parts[1:]:
+            new_blocks.extend(self.markdown_converter.convert(part))
+        return new_blocks
 
-        for marker in paywall_markers:
-            if content_type == "markdown" and marker in content:
-                paywall_marker = marker
-                break
+    def _has_paywall(self, blocks: List[Dict[str, Any]]) -> bool:
+        """Check whether converted blocks contain a paywall divider"""
+        return any(block.get("type") == "paywall" for block in blocks)
 
-        if paywall_marker:
-            # Find where to insert paywall block
-            new_blocks = []
+    def content_has_paywall(self, content: str, content_type: str = "markdown") -> bool:
+        """Check whether content would produce a paywall divider when saved"""
+        blocks = self._convert_content_to_blocks(content, content_type)
+        return self._has_paywall(
+            self._process_paywall_markers(content, blocks, content_type)
+        )
 
-            # Split content by paywall marker to determine position
-            parts = content.split(paywall_marker)
-            if len(parts) > 1:
-                # Convert first part to blocks
-                first_part_blocks = self.markdown_converter.convert(parts[0])
-                new_blocks.extend(first_part_blocks)
+    def _is_free_to_all(self, post: Dict[str, Any]) -> bool:
+        """Check whether a post is currently readable by everyone"""
+        return post.get("audience") in (None, "everyone")
 
-                # Add paywall block
-                new_blocks.append(self.block_builder.paywall())
-
-                # Convert remaining parts
-                for part in parts[1:]:
-                    if part.strip():
-                        part_blocks = self.markdown_converter.convert(part)
-                        new_blocks.extend(part_blocks)
-
-                return new_blocks
-
-        return blocks
+    def adds_paid_audience(self, post: Dict[str, Any], content: str) -> bool:
+        """Check whether updating a post with content would make it paid-only"""
+        return self._is_free_to_all(post) and self.content_has_paywall(content)
 
     def _format_blocks_for_api(self, blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Format blocks for Substack API
@@ -1490,7 +1526,7 @@ class PostHandler:
                 language = block.get("language", "")
                 code_block: Dict[str, Any] = {
                     "type": "code_block",
-                    "content": [{"type": "text", "text": code_content}],
+                    "content": self._normalize_inline_content(code_content),
                 }
                 if language:
                     code_block["attrs"] = {"language": language}
@@ -1498,7 +1534,7 @@ class PostHandler:
 
             elif block_type in ["bulleted-list", "ordered-list"]:
                 list_items = block.get("content", [])
-                for i, item in enumerate(list_items, 1):
+                for i, item in enumerate(list_items, block.get("start", 1)):
                     if isinstance(item, dict) and "content" in item:
                         item_content = item["content"]
                         if isinstance(item_content, list) and len(item_content) > 0:
@@ -1522,7 +1558,7 @@ class PostHandler:
                 post.draft_body["content"].append(
                     {
                         "type": "blockquote",
-                        "content": [self._build_paragraph_node(content)],
+                        "content": self._build_quote_paragraphs(content),
                     }
                 )
 
@@ -1531,6 +1567,21 @@ class PostHandler:
                     post.draft_body["content"].append(
                         self._build_paragraph_node(content)
                     )
+
+    def _build_quote_paragraphs(self, content: Any) -> List[Dict[str, Any]]:
+        """Build one paragraph node per quoted paragraph."""
+        if (
+            isinstance(content, list)
+            and content
+            and all(
+                isinstance(item, dict) and item.get("type") == "paragraph"
+                for item in content
+            )
+        ):
+            return [
+                self._build_paragraph_node(item.get("content", [])) for item in content
+            ]
+        return [self._build_paragraph_node(content)]
 
     def _build_paragraph_node(self, content: Any) -> Dict[str, Any]:
         """Build a paragraph node for the serialized draft body."""
@@ -1542,7 +1593,7 @@ class PostHandler:
     def _normalize_inline_content(self, content: Any) -> List[Dict[str, Any]]:
         """Convert converter text nodes into the structure expected by draft_body."""
         if isinstance(content, str):
-            return [{"type": "text", "text": content}]
+            return [{"type": "text", "text": content}] if content else []
 
         normalized: List[Dict[str, Any]] = []
         for item in content or []:
@@ -1556,6 +1607,8 @@ class PostHandler:
             item_type = item.get("type")
             if item_type == "text":
                 text = item.get("text") or item.get("content", "")
+                if not text:
+                    continue  # Substack's editor rejects empty text nodes
                 node: Dict[str, Any] = {"type": "text", "text": str(text)}
                 marks = self._normalize_marks(item.get("marks", []))
                 if marks:
@@ -1570,7 +1623,7 @@ class PostHandler:
                 if nested_content:
                     normalized.extend(self._normalize_inline_content(nested_content))
 
-        return normalized or [{"type": "text", "text": ""}]
+        return normalized
 
     def _normalize_marks(self, marks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Normalize text marks to the shape used by python-substack draft JSON."""
@@ -1611,13 +1664,17 @@ class PostHandler:
                         "alt": block.get("alt", ""),
                         "title": block.get("caption", ""),
                         "type": None,
-                        "href": None,
+                        "href": block.get("href"),
                         "belowTheFold": False,
                         "internalRedirect": None,
                     },
                 }
             ],
         }
+
+    def _is_text_node(self, item: Any) -> bool:
+        """Check for a text node with possible formatting"""
+        return isinstance(item, dict) and item.get("type") == "text"
 
     def _extract_text_from_content(self, content: Any) -> str:
         """Extract plain text from AST content structure
@@ -1633,50 +1690,18 @@ class PostHandler:
 
         elif isinstance(content, list):
             text_parts = []
-            for item in content:
-                if isinstance(item, dict):
-                    item_type = item.get("type")
-                    item_content = item.get("content", "")
-
-                    # Handle nested structures recursively
-                    if item_type in ["paragraph", "text"]:
-                        if item_type == "text":
-                            # This is a text node with possible formatting
-                            # Check both 'content' and 'text' fields
-                            text = item.get("text") or item.get("content", "")
-                            text = str(text) if text else ""
-                            marks = item.get("marks", [])
-
-                            # Apply formatting based on marks
-                            for mark in marks:
-                                mark_type = mark.get("type")
-                                if mark_type == "strong":
-                                    text = f"**{text}**"
-                                elif mark_type == "em":
-                                    text = f"*{text}*"
-                                elif mark_type == "code":
-                                    text = f"`{text}`"
-                                elif mark_type == "link":
-                                    # Check both direct href and attrs.href
-                                    href = mark.get("href")
-                                    if not href and "attrs" in mark:
-                                        href = mark["attrs"].get("href", "#")
-                                    if not href:
-                                        href = "#"
-                                    text = f"[{text}]({href})"
-
-                            text_parts.append(text)
-                        else:
-                            # This is a paragraph, recursively extract its content
-                            text_parts.append(
-                                self._extract_text_from_content(item_content)
-                            )
-                    else:
-                        # For other types, try to extract content recursively
-                        text_parts.append(self._extract_text_from_content(item_content))
-
-                elif isinstance(item, str):
-                    text_parts.append(item)
+            for is_text, group in itertools.groupby(content, key=self._is_text_node):
+                if is_text:
+                    text_parts.append(render_inline(list(group)))
+                    continue
+                for item in group:
+                    if isinstance(item, dict):
+                        # Handle nested structures recursively
+                        text_parts.append(
+                            self._extract_text_from_content(item.get("content", ""))
+                        )
+                    elif isinstance(item, str):
+                        text_parts.append(item)
 
             return "".join(text_parts)
 

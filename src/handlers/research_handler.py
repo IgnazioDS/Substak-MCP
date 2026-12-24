@@ -14,6 +14,7 @@ from urllib.robotparser import RobotFileParser
 import aiohttp
 from bs4 import BeautifulSoup, Tag
 
+from src.utils.public_fetch import open_public_url, public_session
 from src.version import SERVER_VERSION
 
 logger = logging.getLogger(__name__)
@@ -198,7 +199,7 @@ class ResearchHandler:
         max_results = max(5, min(max_results, 30))
         deep_read_count = max(1, min(deep_read_count, 5))
 
-        async with aiohttp.ClientSession(
+        async with public_session(
             headers={"User-Agent": self.USER_AGENT},
             timeout=aiohttp.ClientTimeout(total=25),
         ) as session:
@@ -244,7 +245,7 @@ class ResearchHandler:
         if not normalized_input_url:
             raise ValueError("Please provide a public Substack post or publication URL")
 
-        async with aiohttp.ClientSession(
+        async with public_session(
             headers={"User-Agent": self.USER_AGENT},
             timeout=aiohttp.ClientTimeout(total=25),
         ) as session:
@@ -540,7 +541,7 @@ class ResearchHandler:
             robots_url = f"{base_url}/robots.txt"
             try:
                 await self._rate_limit_host(parsed.netloc)
-                async with session.get(robots_url) as response:
+                async with open_public_url(session, robots_url) as response:
                     if response.status != 200:
                         self._robots_cache[base_url] = None
                         return True
@@ -568,7 +569,9 @@ class ResearchHandler:
             raise ValueError(f"robots.txt disallows fetching {url}")
 
         await self._rate_limit_host(parsed.netloc)
-        async with session.get(url, allow_redirects=allow_redirects) as response:
+        async with open_public_url(
+            session, url, allow_redirects=allow_redirects
+        ) as response:
             return response.status, await response.text()
 
     def _dedupe_results(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

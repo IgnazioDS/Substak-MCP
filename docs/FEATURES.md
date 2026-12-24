@@ -13,7 +13,7 @@ This file describes the behavior the repository actually ships today.
 
 ### Safety behavior
 
-- Create, update, publish, schedule, duplicate, and delete all require a confirmation token issued by a preview response.
+- Create, update, publish, schedule, duplicate, and delete all require approval: from the user directly when the client supports elicitation, otherwise through a confirmation token issued by a preview response.
 - Scheduling uses a reverse-engineered endpoint and should be smoke-tested on a real publication before relying on it for release claims.
 - Draft preview links are not guaranteed to be shareable. When Substack does not expose a preview token, the server returns an author-only `/publish/post/...` URL.
 - Image uploads reject files larger than 25 MB and validate supported image content before upload.
